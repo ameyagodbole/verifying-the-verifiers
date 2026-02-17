@@ -391,7 +391,7 @@ class FactVerificationResult:
         def custom_encoder(obj: object) -> object:
             if isinstance(obj, FactVerificationLabel):
                 return obj.value
-            return obj
+            raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
         os.makedirs(output_dir, exist_ok=True)
         with open(os.path.join(output_dir, "results.jsonl"), "w") as f:
@@ -430,6 +430,71 @@ class FactVerificationResult:
     def evaluate_with_ambiguous(self, print_result: bool = True, report_granularity: str = "category") -> dict:
         """Legacy method for backward compatibility - now delegates to report_grayfacts"""
         return self._report_grayfacts(self.results, print_result)
+
+
+class InputLLResult:
+    def __init__(self):
+        self.results = []
+
+    def add_result(
+        self,
+        data: FactVerificationDataFormat,
+        prompt_logprobs: list[float],
+        prompt_ranks: list[int],
+        prompt_length: int,
+        response: str,
+    ):
+        self.results.append(
+            {
+                "topic": data.topic,
+                "statement": data.statement,
+                "reference_documents": data.reference_documents,
+                "label": data.label,
+                "category": data.category,
+                "prompt_logprobs": prompt_logprobs,
+                "prompt_ranks": prompt_ranks,
+                "prompt_length": prompt_length,
+                "response": response,
+                "additional_info": data.additional_info,
+            }
+        )
+
+    def _get_dataset_type(self) -> str:
+        """Determine dataset type based on labels present"""
+        labels = set(result["label"] for result in self.results)
+        if FactVerificationLabel.AMBIGUOUS in labels:
+            return "grayfacts"
+        else:
+            return "clearfacts"
+
+    def save(self, output_dir: str) -> None:
+        def custom_encoder(obj: object) -> object:
+            if isinstance(obj, FactVerificationLabel):
+                return obj.value
+            raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+        os.makedirs(output_dir, exist_ok=True)
+        with open(os.path.join(output_dir, "results.jsonl"), "w") as f:
+            for result in self.results:
+                f.write(json.dumps(result, default=custom_encoder) + "\n")
+
+    def load(
+        self,
+        output_dir: str,
+        type: str = None,
+    ) -> None:
+        self.results = []
+
+        def custom_decoder(obj: dict) -> dict:
+            if "label" in obj:
+                obj["label"] = FactVerificationLabel(obj["label"])
+            return obj
+
+        with open(os.path.join(output_dir, "results.jsonl"), "r") as f:
+            lines = f.readlines()
+            for id, line in enumerate(lines):
+                line = json.loads(line, object_hook=custom_decoder)
+                self.results.append(line)
 
 
 class FactVerifierBase(abc.ABC):

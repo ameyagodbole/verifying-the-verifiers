@@ -10,7 +10,7 @@ from tqdm import tqdm
 from common import utils
 from data.templates import DOCUMENT_PLACEHOLDER,STATEMENT_PLACEHOLDER, FEW_SHOT_TEMPLATE, ZERO_SHOT_TEMPLATE,  CLEARCHECK_COT, CLEARCHECK_DIRECT
 from evaluation.tasks import (FactVerificationDataFormat, FactVerificationLabel)
-from models import FactVerificationResult, OpenAIModel
+from models import FactVerificationResult, InputLLResult, OpenAIModel
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 from models.merge_lora import maybe_merge_lora_model
 
@@ -26,9 +26,13 @@ class OpenModelBase(abc.ABC):
         model = LLM(
             model=trained_model_path,
             tokenizer=trained_model_path,
+            dtype='bfloat16',
+            enable_chunked_prefill=True,
+            max_num_batched_tokens=2048,
             trust_remote_code=True,
             tensor_parallel_size=tensor_parallel_size,
             gpu_memory_utilization=gpu_memory_utilization,
+            cpu_offload_gb=2,
             max_model_len=32768,
         )
         if temp_model_path is not None:
@@ -54,6 +58,8 @@ class OpenModelBase(abc.ABC):
         if hasattr(self.tokenizer, 'eos_token_id') and self.tokenizer.eos_token_id is not None:
             return [self.tokenizer.eos_token_id]
         return []
+
+
 class FactAttributorBase(abc.ABC):
     def __init__(self, num_processes: int = 1):
         self.num_processes = num_processes
@@ -62,6 +68,12 @@ class FactAttributorBase(abc.ABC):
     def _fact_attribution(
         self, data: FactVerificationDataFormat
     ) -> tuple[FactVerificationLabel, str]:
+        raise NotImplementedError
+    
+    @abc.abstractmethod
+    def _ll_computation(
+        self, data: FactVerificationDataFormat
+    ) -> tuple[list[float], list[int], int, str]:
         raise NotImplementedError
 
     @staticmethod
@@ -97,6 +109,29 @@ class FactAttributorBase(abc.ABC):
             )
 
         return fact_verification_result
+
+    def run_ll_computation(self, dataset: list[FactVerificationDataFormat]) -> InputLLResult:
+        input_ll_result = InputLLResult()
+        if self.num_processes > 1:
+            with mp.Pool(self.num_processes) as pool:
+                results = list(
+                    tqdm(
+                        pool.imap(self._ll_computation, dataset),
+                        total=len(dataset),
+                        desc="Computing Input Log-Likelihoods...",
+                    )
+                )
+        else:
+            results = []
+            for data in tqdm(dataset, desc="Computing Input Log-Likelihoods..."):
+                results.append(self._ll_computation(data))
+
+        for data, (logprobs, ranks, prompt_length, response) in zip(dataset, results):
+            input_ll_result.add_result(
+                data, prompt_logprobs=logprobs, prompt_ranks=ranks, prompt_length=prompt_length, response=response
+            )
+
+        return input_ll_result
 
 
 class APIFactAttributorBase(FactAttributorBase):
@@ -184,6 +219,19 @@ class OpenFactAttributorBase(FactAttributorBase, OpenModelBase):
         
         return SamplingParams(**params)
 
+    def _get_ll_sampling_params(self):
+        """Override in subclasses to specify sampling parameters"""
+        from vllm import SamplingParams
+        
+        # Compute log-likelihoods without generating any new tokens
+        sampling_params = SamplingParams(
+            temperature=0.0,
+            max_tokens=1,
+            prompt_logprobs=1,  # Get log probabilities for all prompt tokens
+        )
+        
+        return sampling_params
+
     def get_prompt_for_fact_attribution(self, statement: str, passages: list[str]) -> str:
         prompt_format = self._get_prompt_template()
         doc = "\n".join(passages)
@@ -200,6 +248,65 @@ class OpenFactAttributorBase(FactAttributorBase, OpenModelBase):
         """Extract answer from response - override for different extraction methods"""
         answer = utils.extract_last_square_brackets(response)
         return re.sub(r"[^\w\s]", "", answer).strip()
+
+    def run(self, dataset: list[FactVerificationDataFormat]) -> FactVerificationResult:
+        """Batch all prompts and call model.generate() once to use vLLM's full throughput."""
+        fact_verification_result = FactVerificationResult()
+        sampling_params = self._get_sampling_params()
+
+        prompts = [
+            self.get_prompt_for_fact_attribution(data.statement, data.reference_documents)
+            for data in dataset
+        ]
+
+        outputs = self.model.generate(prompts, sampling_params=sampling_params, use_tqdm=True)
+
+        for data, output in zip(dataset, outputs):
+            try:
+                response_text = output.outputs[0].text.strip()
+                answer = self._extract_answer(response_text)
+                result = self._map_attribution_to_verification(answer)
+            except Exception as e:
+                print(f"Error processing response: {e}")
+                response_text = str(e)
+                result = FactVerificationLabel.PARSING_ERROR
+            fact_verification_result.add_result(data, prediction=result, response=response_text)
+
+        return fact_verification_result
+
+    def run_ll_computation(self, dataset: list[FactVerificationDataFormat]) -> InputLLResult:
+        """Batch all prompts and call model.generate() once to use vLLM's full throughput."""
+        input_ll_result = InputLLResult()
+        sampling_params = self._get_ll_sampling_params()
+
+        prompts = [
+            self.get_prompt_for_fact_attribution(data.statement, data.reference_documents)
+            for data in dataset
+        ]
+
+        outputs = self.model.generate(prompts, sampling_params=sampling_params, use_tqdm=True)
+
+        for data, output in zip(dataset, outputs):
+            try:
+                assert output.prompt_logprobs[0] is None, "First token logprob should be None (padding token)"
+                prompt_logprobs = []
+                prompt_ranks = []
+                for token_id, token_logprobs in zip(output.prompt_token_ids[1:], output.prompt_logprobs[1:]):
+                    assert token_id in token_logprobs, f"Token ID {token_id} not found in logprobs ({token_logprobs.keys()})"
+                    prompt_logprobs.append(token_logprobs[token_id].logprob)
+                    prompt_ranks.append(token_logprobs[token_id].rank)
+                response_text = output.outputs[0].text.strip()
+                input_ll_result.add_result(
+                    data, prompt_logprobs=prompt_logprobs, prompt_ranks=prompt_ranks,
+                    prompt_length=len(prompt_logprobs), response=response_text,
+                )
+            except Exception as e:
+                print(f"Error in LL computation: {e}")
+                input_ll_result.add_result(
+                    data, prompt_logprobs=[], prompt_ranks=[], prompt_length=0, response=str(e),
+                )
+
+        return input_ll_result
 
     def _fact_attribution(
         self, data: FactVerificationDataFormat
@@ -222,6 +329,34 @@ class OpenFactAttributorBase(FactAttributorBase, OpenModelBase):
         except Exception as e:
             print(f"Error in fact attribution: {e}")
             return FactVerificationLabel.PARSING_ERROR, str(e)
+    
+    def _ll_computation(
+        self, data: FactVerificationDataFormat
+    ) -> tuple[list[float], list[int], int, str]:
+        try:
+            statement = data.statement
+            passages = data.reference_documents
+            prompt = self.get_prompt_for_fact_attribution(statement, passages)
+            sampling_params = self._get_ll_sampling_params()
+            
+            response = self.model.generate(
+                [prompt], sampling_params=sampling_params, use_tqdm=False
+            )
+
+            output = response[0]
+            # prompt_logprobs is a list of dicts, one per token
+            assert output.prompt_logprobs[0] is None, "First token logprob should be None (padding token)"
+            prompt_logprobs = []
+            prompt_ranks = []
+            for token_id, token_logprobs in zip(output.prompt_token_ids[1:], output.prompt_logprobs[1:]):
+                # Get the logprob for the actual token (key is the token id)
+                assert token_id in token_logprobs, f"Token ID {token_id} not found in logprobs ({token_logprobs.keys()})"
+                prompt_logprobs.append(token_logprobs[token_id].logprob)
+                prompt_ranks.append(token_logprobs[token_id].rank)
+            return prompt_logprobs, prompt_ranks, len(prompt_logprobs), output.outputs[0].text.strip()
+        except Exception as e:
+            print(f"Error in LL computation: {e}")
+            return [], [], 0, str(e)
 
 
 class OpenFactAttributorFewShot(OpenFactAttributorBase):
