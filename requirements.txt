@@ -1,6 +1,6 @@
 # Core ML/AI Packages
 torch==2.6.0
-transformers[torch]
+transformers[torch]<=4.57.3
 vllm==0.8.5
 numpy
 scipy
