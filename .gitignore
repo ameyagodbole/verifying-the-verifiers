@@ -27,3 +27,6 @@ fluidstack_setup.sh
 # Output
 output/
 dataset.jsonl
+
+# Jupyter Notebook checkpoints
+.ipynb_checkpoints
